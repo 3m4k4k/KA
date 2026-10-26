@@ -86,7 +86,7 @@ CHAT_MODEL_PROMPT = (
 
 
 def prompt_for_model(model: str) -> str:
-    return GLM_OCR_PROMPT if "glm-ocr" in model.lower() else CHAT_MODEL_PROMPT
+    return GLM_OCR_PROMPT if "frob/glm-ocr" in model.lower() else CHAT_MODEL_PROMPT
 
 
 def transcribe_image(
@@ -211,7 +211,7 @@ def main() -> None:
         description="Fill in pending_vision pages using a local Ollama vision model."
     )
     parser.add_argument("--output", default="../output", type=Path)
-    parser.add_argument("--model", default="glm-ocr:latest")
+    parser.add_argument("--model", default="frob/glm-ocr")
     parser.add_argument(
         "--force",
         action="store_true",

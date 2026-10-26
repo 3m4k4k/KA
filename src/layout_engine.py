@@ -289,6 +289,12 @@ def _parse_mcq_blocks(
         lbls = [o.label.lower() for o in options]
         if not (len(options) == mode or lbls == list("abcde")):
             rec.anomalies.append(f"unexpected_option_count:{len(options)}")
+        empty_opts = sum(1 for o in options if not o.text.strip())
+        if empty_opts:
+            # "a-" with no text: the option marker matched but the content is
+            # missing (vision model dropped it, or it is an image). Flag it so
+            # the record cannot sit in auto_import looking complete.
+            rec.anomalies.append(f"empty_option_text:{empty_opts}")
         prov = ExtractionProvenance(
             method="layout_profile",
             first_line_ref=b.first.ref if b.first else None,

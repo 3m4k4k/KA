@@ -357,13 +357,10 @@ _ANSWER_LETTERS = r"[a-fA-F](?:\s*[&,]\s*[a-fA-F])*"
 
 def key_token_regex(ak: AnswerKey) -> re.Pattern:
     sep = _cls(ak.separators) if ak.separators else None
-    if sep and ak.allow_space:
-        sepx = rf"(?:\s*{sep}\s*|\s+)"
-    elif sep:
-        sepx = rf"\s*{sep}\s*"
-    else:
-        sepx = r"\s+"
-    return re.compile(rf"(\d{{1,3}}){sepx}({_ANSWER_LETTERS})\b")
+    if sep:
+        # zero or more separators, so "35b", "12-c" and "9. - A" all match
+        return re.compile(rf"(?<!\d)(\d{{1,3}})(?:\s*{sep})*\s*({_ANSWER_LETTERS})\b")
+    return re.compile(rf"(?<!\d)(\d{{1,3}})\s*({_ANSWER_LETTERS})\b")
 
 
 def inline_label_regex(prefixes: list[str]) -> re.Pattern:

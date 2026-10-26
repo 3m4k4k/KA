@@ -74,11 +74,18 @@ def build_lines(doc: SourceDocument) -> list[Line]:
             if j < len(kept) and kept[j] == text:
                 out.append(Line(p.page, i, text, False))
                 j += 1
-            elif is_inline_answer_line(text) or is_key_like_line(text) or _KEY_FRAGMENT_RE.match(text):
+            elif (
+                is_inline_answer_line(text)
+                or is_key_like_line(text)
+                or _KEY_FRAGMENT_RE.match(text)
+                or _OPTION_LIKE_RE.match(text)
+            ):
                 # segmentation's frequency-based furniture stripper can't tell
                 # a repeated "Answer: b" / "3-a" line from a running footer
-                # (there are only a handful of distinct letters). Those lines
-                # are content, so rescue them here; segmentation.py itself is
+                # (there are only a handful of distinct letters), nor a
+                # repeated option line ("a- Lateral." recurs across anatomy
+                # questions on many pages) from one either. Those lines are
+                # content, so rescue them here; segmentation.py itself is
                 # left untouched.
                 out.append(Line(p.page, i, text, False))
             else:
@@ -107,6 +114,9 @@ _KIND_HINTS = {
 }
 # A key entry split across lines: a bare letter ("c", "a & c") or a dangling "50-".
 _KEY_FRAGMENT_RE = re.compile(r"^(?:[a-fA-F](?:\s*[&,]\s*[a-fA-F])*|\d{1,3}\s*[-.):|])$")
+# A line that looks like an option ("a- Lateral.", "(b) Medial", "c . Distal",
+# bare "d-"). Used only to rescue such lines from furniture stripping.
+_OPTION_LIKE_RE = re.compile(r"^\(?[a-hA-H]\s*[-.):\u00b7]")
 _MARK_SYMBOLS = ("*", "\u2713", "\u2714", "(correct)")
 
 

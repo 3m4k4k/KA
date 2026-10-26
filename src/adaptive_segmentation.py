@@ -13,10 +13,20 @@ Wraps segmentation.py (unchanged) with a resolve-validate-learn loop:
   3. Otherwise ask the AI to describe the layout (layout_ai.py), execute that
      description with the deterministic engine, validate. One repair retry
      with the validator's complaints is allowed.
-  4. A validated AI-discovered layout is saved as a *provisional* profile.
+  3b. If the best AI spec is still not PASS, try widening its question/option
+     closers deterministically (no AI call). The AI only sees a bounded digest
+     and tends to list just the dominant marker style (e.g. "a-"), missing a
+     minority style elsewhere in the document ("a."). Each widening is
+     re-extracted and re-validated, and is kept only if it STRICTLY improves
+     the validation result, so a wrong widening cannot sneak through.
+  4. A validated AI-discovered layout (widened or not) is saved as a
+     *provisional* profile.
   5. Every document is validated every time, profile or not.
   6. If nothing validates, the best candidate is still written, flagged at
-     document level (`layout_unresolved`) -- nothing is dropped or repaired.
+     document level -- nothing is dropped or repaired. The flag is
+     `layout_weak:` when the best verdict was WEAK (layout probably right,
+     source text dirty) and `layout_unresolved:` when it was FAIL (layout
+     misread).
 
 Usage:
     python adaptive_segmentation.py --input ../output --output ../questions
@@ -27,6 +37,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -49,12 +60,19 @@ from layout_store import LayoutStore, PROVISIONAL, TRUSTED, LifecyclePolicy  # n
 import layout_ai  # noqa: E402
 from layout_ai import AIUnavailable, PROMPT_VERSION, build_digest, build_user_prompt, evaluate_reply  # noqa: E402
 
+# Closers tried when widening a marker. Deliberately small: each one is a
+# plausible real-world stem/option separator, and the validator rejects any
+# that start matching sentence fragments.
+WIDEN_CLOSERS = ".)-:"
+MAX_WIDEN_PASSES = 6
+
 
 @dataclass
 class AdaptiveConfig:
     use_ai: bool = True
     force_ai: bool = False  # ignore the proposal cache and ask again
     max_ai_attempts: int = 2
+    widen_closers: bool = True  # deterministic closer widening after a non-PASS AI spec
     min_signature_similarity: float = 0.7
     max_profile_candidates: int = 3
     digest_chars: int = 8000
@@ -70,10 +88,24 @@ class _Candidate:
     profile_id: str | None = None
     profile_state: str | None = None
     note: str = ""
+    spec: LayoutSpec | None = None  # set for AI candidates, needed for widening
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _widen_rank(qd: QuestionDocument, rep: ValidationReport, th: Thresholds) -> tuple:
+    """Ranking used only when comparing widened specs. rank_key alone is too
+    coarse here: the report score is an average of pass/warn/fail grades, so
+    a widening that recovers missing questions or removes anomalies can leave
+    it unchanged. Tie-breakers: fewer actionable anomalies, then more
+    questions recovered. verdict and score still dominate, so a widening that
+    makes any check fail can never win."""
+    anomalies = sum(
+        1 for q in qd.questions for a in q.anomalies if not a.startswith(th.ignore_anomaly_prefixes)
+    )
+    return (*rank_key(rep.verdict, rep.score), -anomalies, len(qd.questions))
 
 
 def profile_applicable(spec: LayoutSpec, lines: list[Line]) -> tuple[bool, str]:
@@ -102,6 +134,7 @@ class AdaptiveSegmenter:
         self.stats = {
             "builtin": 0, "profile": 0, "ai_discovered": 0, "unresolved": 0,
             "ai_calls": 0, "ai_cache_hits": 0, "ai_avoided_by_profile": 0,
+            "widen_attempted": 0, "widen_improved": 0,
         }
 
     # -- public -------------------------------------------------------------
@@ -147,7 +180,7 @@ class AdaptiveSegmenter:
                     self.stats["ai_avoided_by_profile"] += 1
                 return self._finalize(cand, cands, doc)
 
-        # 3. AI discovery
+        # 3. AI discovery (+ deterministic closer widening)
         ai_meta = {"attempts": 0, "cache_hit": False, "model": None, "note": None}
         if self.cfg.use_ai:
             cand = self._discover(doc, lines, feats, sig, builtin, ai_meta)
@@ -178,6 +211,71 @@ class AdaptiveSegmenter:
             if q.extraction:
                 q.extraction.profile_state = state
         return _Candidate("profile", qd, rep, prof["profile_id"], state)
+
+    def _widen(self, doc, lines, feats, cand: _Candidate) -> tuple[_Candidate, list[str]] | None:
+        """Deterministic repair of a non-PASS AI spec: add closer characters
+        to the question/option markers, one at a time, and keep a change only
+        if re-extraction + re-validation STRICTLY improves the result.
+
+        Greedy: each pass evaluates every single-closer addition against the
+        current best and takes the best strict improvement; stops when
+        nothing improves, PASS is reached, or MAX_WIDEN_PASSES is hit. No AI
+        call, no change to the source text -- only the layout description
+        changes, and the validator decides whether the new description is
+        better. Returns (candidate, human-readable changes) or None if
+        nothing improved."""
+        if cand.spec is None:
+            return None
+        th = self.cfg.thresholds
+        best_spec, best_qd, best_rep = cand.spec, cand.qdoc, cand.report
+        best_rank = _widen_rank(best_qd, best_rep, th)
+        changes: list[str] = []
+
+        # No early exit on PASS: a PASS can still hide a missed stem or key
+        # entry (the validator tolerates a few). Keep going while a widening
+        # strictly improves (fewer anomalies / more questions recovered).
+        for _ in range(MAX_WIDEN_PASSES):
+            base = best_spec.model_dump(mode="json")
+            round_best = None  # (rank, spec, qdoc, report, change)
+            # (marker block, field, new value, label) -- every single-step widening
+            steps: list[tuple[str, str, str, str]] = []
+            targets = [("question_marker", "closers"), ("option_marker", "closers")]
+            if base.get("answer_key", {}).get("mode") == "section":
+                targets.append(("answer_key", "separators"))
+            for which, fld in targets:
+                block = base.get(which)
+                if not block:
+                    continue
+                for ch in WIDEN_CLOSERS:
+                    if ch not in block[fld]:
+                        steps.append((which, fld, block[fld] + ch, f"{which}.{fld}+={ch!r}"))
+            # Option labels are sometimes transcribed as capitals ("C-Rectus",
+            # "D-Supinator") by the vision model; widen a lower-only marker.
+            om = base.get("option_marker")
+            if om and om.get("case") == "lower":
+                steps.append(("option_marker", "case", "either", "option_marker.case->'either'"))
+            for which, fld, value, label in steps:
+                d = copy.deepcopy(base)
+                d[which][fld] = value
+                try:
+                    s2 = LayoutSpec(**d)
+                    qd = extract_with_spec(doc, lines, compile_spec(s2), method="ai_discovered_layout", profile_id=s2.profile_id())
+                    rep = validate_extraction(qd, lines, feats, th)
+                except Exception:  # noqa: BLE001 -- an invalid widening is just a rejected candidate
+                    continue
+                r = _widen_rank(qd, rep, th)
+                if r > best_rank and (round_best is None or r > round_best[0]):
+                    round_best = (r, s2, qd, rep, label)
+            if round_best is None:
+                break
+            best_rank, best_spec, best_qd, best_rep, change = round_best
+            changes.append(change)
+
+        if not changes:
+            return None
+        wide = _Candidate("ai", best_qd, best_rep, best_spec.profile_id(), None, spec=best_spec)
+        wide.note = f"widened ({', '.join(changes)}): {best_rep.summary()}"
+        return wide, changes
 
     def _discover(self, doc, lines, feats, sig, builtin: _Candidate, meta: dict) -> _Candidate | None:
         key = hashlib.sha1(f"{doc.file_hash}|{PROMPT_VERSION}".encode()).hexdigest()[:20]
@@ -233,11 +331,10 @@ class AdaptiveSegmenter:
 
             qd = extract_with_spec(doc, lines, ev.cspec, method="ai_discovered_layout", profile_id=ev.spec.profile_id())
             rep = validate_extraction(qd, lines, feats, self.cfg.thresholds)
-            cand = _Candidate("ai", qd, rep, ev.spec.profile_id(), None)
+            cand = _Candidate("ai", qd, rep, ev.spec.profile_id(), None, spec=ev.spec)
             cand.note = rep.summary()
             if best is None or rank_key(rep.verdict, rep.score) > rank_key(best.report.verdict, best.report.score):
                 best = cand
-                best_spec = ev.spec
             if rep.verdict == PASS:
                 self._learn(doc, sig, ev.spec, rep, qd, model, cand)
                 break
@@ -245,14 +342,27 @@ class AdaptiveSegmenter:
             if qd.questions:
                 feedback.append(f"it produced {len(qd.questions)} questions; first question text: {qd.questions[0].question_text[:80]!r}")
 
+        # Deterministic repair of the best non-PASS spec (no AI call).
+        if self.cfg.widen_closers and best is not None and best.report.verdict != PASS and best.spec is not None:
+            self.stats["widen_attempted"] += 1
+            widened = self._widen(doc, lines, feats, best)
+            if widened is not None:
+                wide, changes = widened
+                self.stats["widen_improved"] += 1
+                note = "closers widened deterministically: " + ", ".join(changes)
+                meta["note"] = f"{meta['note']}; {note}" if meta.get("note") else note
+                if wide.report.verdict == PASS:
+                    self._learn(doc, sig, wide.spec, wide.report, wide.qdoc, meta.get("model"), wide, widened=True)
+                best = wide
+
         if not replay and attempts:
             self.store.save_proposals(key, attempts)
         return best
 
-    def _learn(self, doc, sig, spec: LayoutSpec, rep, qd, model, cand: _Candidate) -> None:
+    def _learn(self, doc, sig, spec: LayoutSpec, rep, qd, model, cand: _Candidate, widened: bool = False) -> None:
         pid = spec.profile_id()
-        existed = self.store.get(pid) is not None
-        prof = self.store.save_new(spec, sig, origin={"method": "ai", "model": model, "discovered_on": doc.file_hash, "prompt_version": PROMPT_VERSION})
+        origin = {"method": "ai+widen" if widened else "ai", "model": model, "discovered_on": doc.file_hash, "prompt_version": PROMPT_VERSION}
+        self.store.save_new(spec, sig, origin=origin)
         prof = self.store.record_outcome(pid, file_hash=doc.file_hash, document_id=doc.document_id, verdict=PASS, score=rep.score, n_questions=len(qd.questions), signature=sig)
         cand.profile_state = self.store.state(prof)
         cand.profile_id = pid
@@ -293,7 +403,10 @@ class AdaptiveSegmenter:
         # document-level flags (never per-question: that would drag every
         # question of a freshly learned layout into needs_review)
         if unresolved:
-            qd.document_anomalies.append(f"layout_unresolved:{chosen.report.verdict}:{chosen.report.summary()[:160]}")
+            # WEAK = nothing clearly broken (layout probably right, source text
+            # dirty); FAIL = layout misread. Same routing, different meaning.
+            tag = "layout_weak" if chosen.report.verdict == WEAK else "layout_unresolved"
+            qd.document_anomalies.append(f"{tag}:{chosen.report.verdict}:{chosen.report.summary()[:160]}")
         elif chosen.source != "builtin":
             if chosen.profile_state == PROVISIONAL:
                 qd.document_anomalies.append(f"layout_profile_provisional:{chosen.profile_id}")
@@ -331,6 +444,7 @@ def main() -> None:
     ap.add_argument("--model", help="Ollama model name (provider=ollama)")
     ap.add_argument("--no-ai", action="store_true", help="Builtin parsers + stored profiles only.")
     ap.add_argument("--force-ai", action="store_true", help="Ignore cached AI proposals and ask again.")
+    ap.add_argument("--no-widen", action="store_true", help="Disable deterministic closer widening of AI specs.")
     ap.add_argument("--max-attempts", type=int, default=2)
     ap.add_argument("--max-wait", type=float, default=120.0)
     args = ap.parse_args()
@@ -342,7 +456,12 @@ def main() -> None:
         print(f"No SourceDocuments found in {in_root}. Run main.py first.")
         return
 
-    cfg = AdaptiveConfig(use_ai=not (args.no_ai or args.provider == "none"), force_ai=args.force_ai, max_ai_attempts=args.max_attempts)
+    cfg = AdaptiveConfig(
+        use_ai=not (args.no_ai or args.provider == "none"),
+        force_ai=args.force_ai,
+        max_ai_attempts=args.max_attempts,
+        widen_closers=not args.no_widen,
+    )
     seg = AdaptiveSegmenter(LayoutStore(args.store.resolve()), _make_client(args), cfg)
     if seg.llm is None:
         cfg.use_ai = False
