@@ -551,7 +551,7 @@ def main() -> None:
 
     doc_paths = sorted(input_root.glob("DOC-*.json"))
     if not doc_paths:
-        print(f"No question documents found in {input_root}. Run segmentation.py first.")
+        print(f"No question documents found in {input_root}. Run extract_questions.py first.")
         return
 
     stats = {"docs_touched": 0, "docs_skipped": 0, "questions_reviewed": 0}

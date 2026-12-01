@@ -1,5 +1,11 @@
 """
-Rate-limit-aware model router for Groq's free tier.
+Rate-limit-aware model router for free LLM API tiers.
+
+Originally Groq-only; it now talks to ANY OpenAI-compatible chat
+endpoint (Groq, NVIDIA build.nvidia.com, Mistral -- see providers.py).
+One router = one provider + one priority-ordered model list + one
+persisted ledger. The Groq defaults are unchanged, so existing callers
+keep working. answer_check.py builds one router per juror.
 
 NOT a pipeline stage by itself -- it's the transport layer the future
 answer-correctness / explanation stage will call instead of talking to
@@ -61,6 +67,7 @@ import argparse
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,17 +190,70 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 def extract_json(text: str | None) -> dict | None:
     """Pull a JSON object out of a model reply. Strips <think>...</think>
     first -- Qwen-family models can emit reasoning inline, and braces
-    inside it would otherwise poison the match."""
+    inside it would otherwise poison the match. Falls back to scanning
+    for the LAST complete top-level JSON object, so a reply with a
+    markdown fence or a sentence after the JSON (that contains a brace)
+    is still usable -- the first big overnight run threw away ~90
+    finished answers that only failed this step."""
     if not text:
         return None
     text = _THINK_RE.sub("", text)
     m = _JSON_BLOCK_RE.search(text)
-    if not m:
-        return None
-    try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    dec = json.JSONDecoder()
+    found = None
+    i = text.find("{")
+    while i != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            found = obj
+        i = text.find("{", end)  # skip past it: never return a nested object
+    return found
+
+
+def _read_stream(resp) -> dict:
+    """Server-sent-events chat stream -> the same shape as a normal
+    (non-streamed) chat completion body."""
+    content: list[str] = []
+    reasoning: list[str] = []
+    finish = None
+    usage: dict = {}
+    for raw in resp.iter_lines():
+        if not raw:
+            continue
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for ch in chunk.get("choices") or []:
+            delta = ch.get("delta") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            r = delta.get("reasoning_content") or delta.get("reasoning")
+            if r:
+                reasoning.append(r)
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+    return {
+        "choices": [{"message": {"content": "".join(content), "reasoning_content": "".join(reasoning)},
+                     "finish_reason": finish}],
+        "usage": usage,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +275,8 @@ class Ledger:
         self.now = now_fn
         self.buckets: dict[str, dict[str, list[float]]] = {}  # model -> dim -> [level, ts]
         self.cooldowns: dict[str, float] = {}  # model -> unix ts it's usable again
+        # one router may serve several threads (parallel questions)
+        self._lock = threading.RLock()
         self._load()
 
     @staticmethod
@@ -246,6 +308,10 @@ class Ledger:
         self.cooldowns = {m: t for m, t in self.cooldowns.items() if t > now}
 
     def _save(self) -> None:
+        with self._lock:
+            self._save_unlocked()
+
+    def _save_unlocked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"buckets": self.buckets, "cooldowns": self.cooldowns}))
@@ -259,16 +325,18 @@ class Ledger:
         return max(0.0, b[0] - (self.now() - b[1]) * lim / win)
 
     def charge(self, spec: ModelSpec, tpm_tokens: float, tpd_tokens: float) -> None:
-        now = self.now()
-        for dim, amt in (("rpm", 1), ("rpd", 1), ("tpm", tpm_tokens), ("tpd", tpd_tokens)):
-            self.buckets.setdefault(spec.name, {})[dim] = [self.level(spec, dim) + amt, now]
-        self._prune()
-        self._save()
+        with self._lock:
+            now = self.now()
+            for dim, amt in (("rpm", 1), ("rpd", 1), ("tpm", tpm_tokens), ("tpd", tpd_tokens)):
+                self.buckets.setdefault(spec.name, {})[dim] = [self.level(spec, dim) + amt, now]
+            self._prune()
+            self._save()
 
     def set_cooldown(self, model: str, seconds: float) -> None:
-        until = self.now() + max(seconds, 0.0)
-        self.cooldowns[model] = max(self.cooldowns.get(model, 0.0), until)
-        self._save()
+        with self._lock:
+            until = self.now() + max(seconds, 0.0)
+            self.cooldowns[model] = max(self.cooldowns.get(model, 0.0), until)
+            self._save()
 
     def cooldown_left(self, model: str) -> float:
         return max(self.cooldowns.get(model, 0.0) - self.now(), 0.0)
@@ -306,8 +374,22 @@ class GroqRouter:
         now_fn=time.time,
         sleep_fn=time.sleep,
         post_fn=requests.post,
+        base_url: str = GROQ_CHAT_URL,
+        provider: str = "groq",
+        token_param: str = "max_completion_tokens",
+        timeout_s: float = 90.0,
+        stream: bool = False,
     ):
         self.api_key = api_key
+        self.chat_url = base_url
+        self.provider = provider
+        # Groq: max_completion_tokens. NVIDIA / Mistral: max_tokens.
+        self.token_param = token_param
+        self.timeout_s = timeout_s
+        # Stream the reply. NVIDIA's gateway drops or 504s long
+        # NON-streamed requests (the big reasoning models think for
+        # minutes); a stream keeps the connection alive.
+        self.stream = stream
         self.models = models if models is not None else list(DEFAULT_MODELS)
         self.margin = margin
         self.max_wait_s = max_wait_s
@@ -317,14 +399,14 @@ class GroqRouter:
         self.sleep = sleep_fn
         self.post = post_fn
         if ledger_path is None:
-            ledger_path = Path(__file__).resolve().parent.parent / "cache" / "groq_usage.json"
+            ledger_path = Path(__file__).resolve().parent.parent / "cache" / f"{provider}_usage.json"
         self.ledger = Ledger(ledger_path, now_fn)
         self.disabled: set[str] = set()  # models that returned a hard 400/404 this session
         self.calls_by_model: dict[str, int] = {}
 
     def _log(self, msg: str) -> None:
         if self.verbose:
-            print(f"  [router] {msg}")
+            print(f"  [{self.provider}] {msg}")
 
     # -- public ---------------------------------------------------------
 
@@ -401,14 +483,25 @@ class GroqRouter:
                 {"role": "user", "content": user},
             ],
             "temperature": temperature,
-            "max_completion_tokens": max_completion_tokens,
+            self.token_param: max_completion_tokens,
+            # last, so a model can override e.g. temperature or add
+            # reasoning_effort (unsupported params -> HTTP 400 -> disabled)
             **spec.extra_params,
         }
+        if self.stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
         headers = {"Authorization": f"Bearer {self.api_key}"}
         start = self.now()
 
         try:
-            resp = self.post(GROQ_CHAT_URL, json=payload, headers=headers, timeout=90)
+            if self.stream:
+                # (connect, max silence between chunks): the first chunk
+                # can take a while when the free endpoint is queueing
+                resp = self.post(self.chat_url, json=payload, headers=headers,
+                                 timeout=(15, self.timeout_s), stream=True)
+            else:
+                resp = self.post(self.chat_url, json=payload, headers=headers, timeout=self.timeout_s)
         except requests.RequestException as exc:
             self._log(f"{spec.name}: network error ({exc}); 15s cooldown")
             self.ledger.set_cooldown(spec.name, 15)
@@ -423,11 +516,17 @@ class GroqRouter:
                 retry_after = parse_duration(m.group(1)) if m else None
             cooldown = (retry_after if retry_after is not None else 30.0) + 1.0
             self.ledger.set_cooldown(spec.name, cooldown)
-            self._log(f"{spec.name}: 429, cooling down {cooldown:.0f}s -> next model")
+            self._log(f"{spec.name}: 429, cooling down {cooldown:.0f}s -> next model -- {(resp.text or '')[:160]}")
             return None
 
         if code in (401, 403):
-            raise FatalAPIError(f"HTTP {code} from Groq -- check GROQ_API_KEY: {(resp.text or '')[:200]}")
+            raise FatalAPIError(f"HTTP {code} from {self.provider} -- check the API key: {(resp.text or '')[:200]}")
+
+        if code == 402:
+            # out of free credits on this account: nothing to wait for
+            self.disabled.add(spec.name)
+            self._log(f"{spec.name}: HTTP 402 (out of credits), disabling for this run -- {(resp.text or '')[:200]}")
+            return None
 
         if code in (400, 404):
             self.disabled.add(spec.name)
@@ -444,7 +543,16 @@ class GroqRouter:
             self._log(f"{spec.name}: HTTP {code}, 20s cooldown -- {(resp.text or '')[:200]}")
             return None
 
-        body = resp.json()
+        try:
+            body = _read_stream(resp) if self.stream else resp.json()
+        except requests.RequestException as exc:
+            self._log(f"{spec.name}: stream broke ({str(exc)[:120]}); 15s cooldown")
+            self.ledger.set_cooldown(spec.name, 15)
+            return None
+        except ValueError:
+            self.ledger.set_cooldown(spec.name, 20)
+            self._log(f"{spec.name}: non-JSON 200 response, 20s cooldown")
+            return None
         choice = (body.get("choices") or [{}])[0]
         text = (choice.get("message") or {}).get("content") or ""
         usage = body.get("usage") or {}

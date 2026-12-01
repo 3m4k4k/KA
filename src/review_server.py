@@ -59,10 +59,12 @@ Image lookup: QuestionRecord doesn't carry rendered_image_path itself
 (that lives on SourceDocument/PageExtraction, from the ingestion
 layer) -- source_spans gives page numbers, and this stage cross-
 references --source-dir/<document_id>.json (main.py's output) to find
-each page's rendered_image_path, if any. Pages that extracted cleanly
-from a text layer have no render at all -- the UI shows "no page image
-available" rather than erroring, since that's expected and correct for
-clean-text documents.
+each page's rendered_image_path, if any. extract_questions.py only
+saves renders for pages holding a question with an extraction anomaly,
+so any other page (e.g. a clean text-layer page whose question is in
+the queue because of an AI concern or answer-check disagreement) is
+rendered on demand from the original PDF and cached under
+--source-dir/_renders, the same place and naming extraction uses.
 
 Why a bespoke http.server instead of a framework: this is a single-
 user local tool run by one person reviewing their own files, not a
@@ -88,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import threading
 from datetime import datetime, timezone
@@ -106,6 +109,103 @@ from question_schemas import (  # noqa: E402
 from schemas import SourceDocument  # noqa: E402
 from ai_parser import route  # noqa: E402  -- single source of truth for routing
 
+# Same DPI extract_questions.py uses for its renders.
+RENDER_DPI = 110
+
+
+# -- review categories -------------------------------------------------
+#
+# Every queued question gets ONE primary category (the most serious
+# reason it's here) plus the full list of categories that apply. The
+# queue is ordered by file, then by primary category in the order
+# below, so the reviewer works through the worst problems in each file
+# first. This is display/ordering only -- routing (in or out of the
+# queue) is still decided solely by ai_parser.route().
+
+REVIEW_CATEGORIES: list[tuple[str, str]] = [
+    ("wrong_key", "Answer key looks wrong"),
+    ("garbled", "Garbled / unreadable text"),
+    ("answer_issue", "Answer missing or not in options"),
+    ("structure", "Options / numbering broken"),
+    ("checker", "Answer checker raised concerns"),
+    ("low_confidence", "Low AI confidence"),
+    ("other", "Other"),
+]
+_CATEGORY_RANK = {key: i for i, (key, _) in enumerate(REVIEW_CATEGORIES)}
+_CATEGORY_LABEL = dict(REVIEW_CATEGORIES)
+
+# Known anomaly names from qextract/build.py; anything not listed falls
+# back to keyword matching in _anomaly_category().
+_ANOMALY_CATEGORY = {
+    "low_ocr_confidence_text": "garbled",
+    "unclassified_text_in_question": "garbled",
+    "isolated_letters_unexplained": "garbled",
+    "unused_numbered_line_inside": "garbled",
+    "answer_not_in_options": "answer_issue",
+    "answer_missing_in_key": "answer_issue",
+    "answer_key_cell_unreadable": "answer_issue",
+    "answer_read_with_low_ocr_confidence": "answer_issue",
+    "no_answer_key_for_chapter": "answer_issue",
+    "multiple_answers_in_source": "answer_issue",
+    "option_labels_not_contiguous": "structure",
+    "option_label_irregular": "structure",
+    "option_style_differs_from_document": "structure",
+    "duplicate_option_labels": "structure",
+    "repeated_option_sequence_possible_merged_questions": "structure",
+    "question_number_not_found_inferred_from_sequence": "structure",
+}
+
+_GARBLED_WORDS = ("garbl", "unreadable", "illegible", "truncat", "cut_off", "cut off",
+                  "duplicated_question_text", "ocr", "corrupt", "noise")
+_ANSWER_WORDS = ("answer", "no_matching_option", "key")
+_STRUCTURE_WORDS = ("option", "label", "duplicate", "number", "merged", "pair")
+
+
+def _anomaly_category(anomaly: str) -> str:
+    name = anomaly.split(":", 1)[0].strip()
+    if name in _ANOMALY_CATEGORY:
+        return _ANOMALY_CATEGORY[name]
+    low = name.lower()
+    if any(w in low for w in _ANSWER_WORDS):
+        return "answer_issue"
+    if any(w in low for w in _GARBLED_WORDS):
+        return "garbled"
+    return "structure"
+
+
+def _concern_category(concern: str) -> str:
+    """ai_concerns are free text from the model, so keyword-match them."""
+    low = concern.lower()
+    if "incorrect" in low or "wrong answer" in low or "answer_is_wrong" in low:
+        return "wrong_key"
+    if any(w in low for w in _GARBLED_WORDS):
+        return "garbled"
+    if any(w in low for w in _ANSWER_WORDS):
+        return "answer_issue"
+    if any(w in low for w in _STRUCTURE_WORDS):
+        return "structure"
+    return "other"
+
+
+def review_categories(q: QuestionRecord, threshold: float) -> list[str]:
+    """All categories that apply to q, most serious first."""
+    found: set[str] = set()
+    if q.check_agrees is False:
+        found.add("wrong_key")
+    for a in q.anomalies:
+        if a.startswith("duplicate_question_merged"):
+            continue  # informational only, see ai_parser._INFORMATIONAL_ANOMALY_PREFIXES
+        found.add(_anomaly_category(a))
+    for c in q.ai_concerns or []:
+        found.add(_concern_category(c))
+    if q.check_concerns:
+        found.add("checker")
+    if q.ai_confidence is None or q.ai_confidence < threshold:
+        found.add("low_confidence")
+    if not found:
+        found.add("other")
+    return sorted(found, key=_CATEGORY_RANK.__getitem__)
+
 
 def _options_key(opts: list[Option] | None) -> tuple | None:
     if opts is None:
@@ -119,6 +219,49 @@ def _matching_pairs_key(pairs: list[MatchingPair] | None) -> tuple | None:
     return tuple(
         (p.left_label, p.left_text, p.right_label, p.right_text) for p in pairs
     )
+
+_REF_PAGE_RE = re.compile(r"^p(\d+):")
+
+
+def _ref_page(ref: str | None) -> int | None:
+    """Page number from a qextract row ref like "p36:r812"."""
+    if not ref:
+        return None
+    m = _REF_PAGE_RE.match(ref)
+    return int(m.group(1)) if m else None
+
+
+def _answer_key_info(q: QuestionRecord) -> tuple[list[int], list[dict]]:
+    """Where this question's answer was read from, so the review page can
+    show the answer-key page next to the question's own page(s).
+
+    Returns (pages, evidence): every page referenced by
+    extraction.answer_ref or answer_evidence[*].ref (in first-seen order,
+    including pages the question itself sits on -- the frontend decides
+    what to show), plus a compact list of the evidence entries.
+    """
+    pages: list[int] = []
+
+    def add(pg: int | None) -> None:
+        if pg is not None and pg not in pages:
+            pages.append(pg)
+
+    if q.extraction is not None:
+        add(_ref_page(q.extraction.answer_ref))
+    evidence = []
+    for ev in q.answer_evidence:
+        pg = _ref_page(ev.ref)
+        add(pg)
+        evidence.append(
+            {
+                "kind": ev.kind,
+                "value": ev.value,
+                "page": pg,
+                "block_title": ev.block_title,
+            }
+        )
+    return pages, evidence
+
 
 STATIC_DIR = Path(__file__).resolve().parent / "review_static"
 
@@ -143,6 +286,7 @@ class ReviewStore:
         self.threshold = threshold
         self.force = force
         self._lock = threading.Lock()
+        self._render_lock = threading.Lock()
 
         self._doc_paths: dict[str, Path] = {}
         self._docs: dict[str, QuestionDocument] = {}
@@ -225,6 +369,62 @@ class ReviewStore:
                     by_member[m] = members
         return by_member
 
+    # -- identical questions with a key ---------------------------------
+
+    @staticmethod
+    def _content_key(q: QuestionRecord) -> tuple | None:
+        """Normalized (stem, options) of the question as it currently
+        stands (reviewer overrides win), or None if too thin to compare."""
+        text = q.verified_question_text or q.question_text or ""
+        opts = q.verified_options if q.verified_options is not None else q.options
+
+        def norm(t: str) -> str:
+            return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+
+        stem = norm(text)
+        if len(stem) < 12:
+            return None
+        return (stem, tuple(norm(o.text) for o in opts))
+
+    def _identical_index(self) -> dict[tuple, list[str]]:
+        """content key -> question_ids, over the whole corpus. Computed fresh
+        on every request, like the duplicate groups."""
+        index: dict[tuple, list[str]] = {}
+        for qid, (_, q) in self._question_index.items():
+            k = self._content_key(q)
+            if k is not None:
+                index.setdefault(k, []).append(qid)
+        return index
+
+    def _identical_answered(self, q: QuestionRecord, index: dict[tuple, list[str]]) -> list[dict]:
+        """Other questions with exactly the same stem + options that DO
+        have an answer (e.g. a chapter reprinted later in the file without
+        its key). Shown to the reviewer as a hint only -- never copied
+        into this record's source_answer."""
+        k = self._content_key(q)
+        if k is None:
+            return []
+        out = []
+        for other_id in index.get(k, []):
+            if other_id == q.question_id:
+                continue
+            doc_id, other = self._question_index[other_id]
+            answer = other.verified_answer or other.source_answer
+            if not answer:
+                continue
+            out.append(
+                {
+                    "question_id": other_id,
+                    "document_id": doc_id,
+                    "original_filename": self._docs[doc_id].original_filename,
+                    "chapter_title": other.chapter_title or other.group_label,
+                    "question_number": other.question_number,
+                    "answer": answer,
+                    "answer_from": "verified" if other.verified_answer else "source key",
+                }
+            )
+        return out
+
     # -- queue -----------------------------------------------------
 
     def _in_queue(self, q: QuestionRecord) -> bool:
@@ -237,22 +437,34 @@ class ReviewStore:
     def build_queue(self) -> list[dict]:
         items: list[dict] = []
         with self._lock:
+            ident = self._identical_index()
             for document_id, doc in self._docs.items():
                 for q in doc.questions:
                     if not self._in_queue(q):
                         continue
-                    items.append(self._to_queue_item(doc, q))
-        # Stable, predictable order: by document, then question number
-        # numerically where possible.
+                    items.append(self._to_queue_item(doc, q, ident))
+        # Grouped by file, then most serious problem first (see
+        # REVIEW_CATEGORIES), then question order within the file.
         def sort_key(item):
             num = item["question_number"]
             num_key = int(num) if num.isdigit() else float("inf")
-            return (item["document_id"], item["section_type"], item["group_label"] or "", num_key)
+            return (
+                (item["original_filename"] or item["document_id"]).lower(),
+                item["document_id"],
+                item["review_category_rank"],
+                item["section_type"],
+                item["group_label"] or "",
+                num_key,
+            )
 
         items.sort(key=sort_key)
         return items
 
-    def _to_queue_item(self, doc: QuestionDocument, q: QuestionRecord) -> dict:
+    def _to_queue_item(
+        self, doc: QuestionDocument, q: QuestionRecord, ident: dict[tuple, list[str]] | None = None
+    ) -> dict:
+        if ident is None:
+            ident = self._identical_index()
         pages = sorted({p for span in q.source_spans for p in span.pages})
         image_urls = [
             f"/api/image?doc={doc.document_id}&page={pg}" for pg in pages
@@ -282,9 +494,20 @@ class ReviewStore:
         # with no duplicates at all reads as 0, not 1.
         duplicate_count = len(dup_members) if dup_members else 0
 
+        categories = review_categories(q, self.threshold)
+        primary = categories[0]
+
+        answer_pages, answer_evidence = _answer_key_info(q)
+
         return {
             "question_id": q.question_id,
             "document_id": doc.document_id,
+            "review_category": primary,
+            "review_category_label": _CATEGORY_LABEL[primary],
+            "review_category_rank": _CATEGORY_RANK[primary],
+            "review_categories": [
+                {"key": k, "label": _CATEGORY_LABEL[k]} for k in categories
+            ],
             "original_filename": doc.original_filename,
             "subject": doc.subject,
             "topic": doc.topic,
@@ -309,8 +532,18 @@ class ReviewStore:
             "check_why_others_wrong": q.check_why_others_wrong,
             "check_concerns": q.check_concerns,
             "check_model_used": q.check_model_used,
+            "check_status": q.check_status,
+            "check_votes": q.check_votes,
             "pages": pages,
             "image_urls": image_urls,
+            # where source_answer was read from (answer-key page(s)); may
+            # overlap `pages` when the key sits on the question's own page
+            "answer_pages": answer_pages,
+            "answer_image_urls": [
+                f"/api/image?doc={doc.document_id}&page={pg}" for pg in answer_pages
+            ],
+            "answer_evidence": answer_evidence,
+            "identical_answered": self._identical_answered(q, ident),
             # -- structural review (Layer 4 addition) --
             "duplicate_of_question_id": q.duplicate_of_question_id,
             "duplicate_group": duplicate_group,
@@ -335,21 +568,85 @@ class ReviewStore:
         src = self._source_docs.get(document_id)
         if src is None:
             return None
+        render_dir = self.source_dir / "_renders"
         for p in src.pages:
-            if p.page != page or not p.rendered_image_path:
+            if p.page != page:
                 continue
-            stored = Path(p.rendered_image_path)
-            if stored.exists():
-                return stored
-            # Portability fallback: the path was recorded on whatever
-            # machine ran ingestion. If this tool is running somewhere
-            # else (or the project folder moved), try the same
-            # basename under this machine's --source-dir/_renders.
-            fallback = self.source_dir / "_renders" / stored.name
-            if fallback.exists():
-                return fallback
-            return None
+            if p.rendered_image_path:
+                stored = Path(p.rendered_image_path)
+                if stored.exists():
+                    return stored
+                # Portability fallback: the path was recorded on whatever
+                # machine ran ingestion. If this tool is running somewhere
+                # else (or the project folder moved), try the same
+                # basename under this machine's --source-dir/_renders.
+                fallback = render_dir / stored.name
+                if fallback.exists():
+                    return fallback
+            # No render saved at extraction time (extract_questions.py only
+            # renders pages holding a question with an extraction anomaly,
+            # but questions also reach the queue via AI concerns or
+            # answer-check disagreements). Render the page from the
+            # original PDF now and cache it under --source-dir/_renders.
+            return self._render_on_demand(src, page, render_dir)
         return None
+
+    def _resolve_original(self, src: SourceDocument) -> Path | None:
+        """original_path is recorded relative to wherever extraction ran
+        (usually src/, e.g. "../input/<name>.pdf"), so try a few anchors."""
+        candidates = []
+        if src.original_path:
+            raw = Path(src.original_path)
+            candidates.append(raw)
+            if not raw.is_absolute():
+                candidates.append(Path(__file__).resolve().parent / raw)
+                candidates.append(self.source_dir / raw)
+        candidates.append(self.source_dir.parent / "input" / src.original_filename)
+        for c in candidates:
+            try:
+                if c.is_file():
+                    return c.resolve()
+            except OSError:
+                continue
+        # Last resort: the file may sit in a subject/topic subfolder.
+        input_dir = self.source_dir.parent / "input"
+        if input_dir.is_dir():
+            for hit in input_dir.rglob(src.original_filename):
+                if hit.is_file():
+                    return hit.resolve()
+        return None
+
+    def _render_on_demand(self, src: SourceDocument, page: int, render_dir: Path) -> Path | None:
+        target = render_dir / f"{src.document_id}_p{page:04d}.png"
+        if target.exists():
+            return target
+        if src.file_type.value != "pdf":
+            return None
+        pdf_path = self._resolve_original(src)
+        if pdf_path is None:
+            print(f"[image] {src.document_id} p{page}: original file not found "
+                  f"({src.original_path!r})")
+            return None
+        try:
+            import pymupdf
+        except ImportError:
+            print("[image] pymupdf not installed; can't render pages on demand")
+            return None
+        with self._render_lock:
+            if target.exists():  # another request rendered it meanwhile
+                return target
+            try:
+                render_dir.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_suffix(".tmp.png")
+                with pymupdf.open(pdf_path) as pdf:
+                    if not 1 <= page <= pdf.page_count:
+                        return None
+                    pdf[page - 1].get_pixmap(dpi=RENDER_DPI).save(str(tmp))
+                tmp.replace(target)
+            except Exception as exc:  # noqa: BLE001 -- report, don't crash the server
+                print(f"[image] {src.document_id} p{page}: render failed: {exc}")
+                return None
+        return target
 
     # -- writes --------------------------------------------------------
 

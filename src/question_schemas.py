@@ -52,6 +52,10 @@ class Option(BaseModel):
 
     label: str  # as it appeared in source: "a", "A", "1", etc. -- not normalized to a fixed set
     text: str
+    # qextract: how the label was read -- "text" (printed), "glyph" (a
+    # circled/boxed graphic recognised by OCR) or "inline" (split out of a
+    # line holding several options). Additive; None on older records.
+    label_source: Optional[str] = None
 
 
 class MatchingPair(BaseModel):
@@ -116,6 +120,31 @@ class ExtractionProvenance(BaseModel):
     first_line_ref: Optional[str] = None
     last_line_ref: Optional[str] = None
     answer_ref: Optional[str] = None  # where source_answer was read from
+
+
+class AnswerEvidence(BaseModel):
+    """One piece of evidence for source_answer, as found in the source.
+
+    kind: key_table (a separate key: list/table/strip), answer_line
+    ("Answer: b" under the question), side_mark (an isolated letter beside
+    the question), marked_option (an option flagged by * / check mark or
+    by a style that differs from all its siblings).
+    """
+
+    kind: str
+    value: str
+    ref: Optional[str] = None  # "p36:r812" = page 36, global row 812
+    block_title: Optional[str] = None
+    ocr_confidence: Optional[float] = None
+
+
+class ChapterInfo(BaseModel):
+    index: int  # 1-based, order of appearance
+    title: Optional[str] = None
+    heading_path: list[str] = Field(default_factory=list)  # outer -> inner headings seen
+    question_count: int = 0
+    first_page: Optional[int] = None
+    key_blocks: list[str] = Field(default_factory=list)  # titles/refs of aligned key blocks
 
 
 class LayoutResolution(BaseModel):
@@ -279,6 +308,38 @@ class QuestionRecord(BaseModel):
     check_model_used: Optional[str] = None
     check_input_hash: Optional[str] = None
     check_reviewed_at: Optional[str] = None
+    # Jury mode (answer_check.py, several independent models answer
+    # BLIND -- none of them is shown the key):
+    # check_status: confirmed | majority | key_likely_wrong | contested |
+    #   proposed | no_consensus | explained (a human already set
+    #   verified_answer, so only an explanation was generated).
+    # check_votes: juror name -> option label it picked (None = it said
+    #   no option is correct). check_model_used lists the jurors.
+    check_status: Optional[str] = None
+    check_votes: Optional[dict[str, Optional[str]]] = None
+
+    # ---- qextract (layout-independent extractor) -- additive, optional ----
+    # code follows the MediQ reference coding: SUBJECT-MODULE-CHAPTER-NUMBER,
+    # e.g. "AN-NEC-03-07" = Anatomy, Neck, 3rd chapter of this document,
+    # question printed as 7. Unique inside a document; question_id prefixes
+    # it with the document id so it is unique across the corpus.
+    code: Optional[str] = None
+    chapter_index: Optional[int] = None
+    chapter_title: Optional[str] = None
+    section_heading: Optional[str] = None
+    # provenance printed next to the question, normalised ("2019",
+    # "DEPT BOOK", "IPKA", "COMMON", "BATCH 194", "PREVIOUS YEARS") and raw.
+    source_tags: list[str] = Field(default_factory=list)
+    source_tags_raw: list[str] = Field(default_factory=list)
+    source_code: Optional[str] = None  # a question code printed in the source itself
+    # explanation ONLY when printed in the source (never generated here;
+    # generated explanations live in check_explanation).
+    explanation: Optional[str] = None
+    answer_evidence: list[AnswerEvidence] = Field(default_factory=list)
+    # text inside the question region that is neither stem, option, answer
+    # nor explanation -- kept verbatim and flagged, never dropped.
+    unclassified_text: Optional[str] = None
+    extraction_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class QuestionDocument(BaseModel):
@@ -302,6 +363,14 @@ class QuestionDocument(BaseModel):
     # How the layout of this document was resolved (adaptive layer).
     # Additive; None on documents segmented by plain segmentation.py.
     layout_resolution: Optional[LayoutResolution] = None
+
+    # ---- qextract -- additive, optional ----
+    module: Optional[str] = None  # e.g. "205" from "Anatomy | 205 | Neck | Galal.pdf"
+    author: Optional[str] = None  # e.g. "Galal"
+    file_hash: Optional[str] = None
+    extractor_version: Optional[str] = None
+    chapters: list[ChapterInfo] = Field(default_factory=list)
+    extraction_report: Optional[dict] = None
 
     needs_review: bool = False
     review_reasons: list[str] = Field(default_factory=list)
